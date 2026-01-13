@@ -1,0 +1,20 @@
+[project]
+name = "jazz"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "equinox>=0.13.0",
+    "mypy>=1.17.0",
+    "optax>=0.2.5",
+    "torchvision>=0.15.0",
+    "torch>=2.0.0",
+]
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

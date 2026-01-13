@@ -1,0 +1,1 @@
+An implementation of the EquiProp algorithm for training energy-based models using JAX and Equinox.
