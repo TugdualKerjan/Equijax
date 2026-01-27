@@ -10,7 +10,7 @@ dependencies = [
     "optax>=0.2.5",
     "torchvision>=0.15.0",
     "torch>=2.0.0",
-    "jax[cuda]>=0.6.2",
+    "jax>=0.6.2",
     "sympy>=1.14.0",
     "sympy2jax>=0.0.7",
 ]
@@ -21,3 +21,8 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[dependency-groups]
+dev = [
+    "pre-commit>=4.5.1",
+]

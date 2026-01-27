@@ -12,12 +12,11 @@ class Model(eqx.Module):
     states: list[Free]
     params: list[Param]
 
+
+class EBM(Model):
     @staticmethod
-    def init(layer_dims: list[int], key: Array):
-        """
-        Initialize model with given layer dimensions.
-        layer_dims: [input_dim, hidden1, hidden2, ..., output_dim]
-        """
+    def build_model(layer_dims: list[int], key: Array) -> "EBM":
+        """Initialize EBM model."""
         n_layers = len(layer_dims) - 1  # number of weight matrices
         keys = jax.random.split(key, n_layers)
 
@@ -30,12 +29,10 @@ class Model(eqx.Module):
             for i in range(n_layers)
         ]
 
-        return Model(states=states, params=params)
+        return EBM(states=states, params=params)
 
-
-class EBM(Model):
     @jax.jit
-    def energy(model: Model, x: Array, target: Array, beta: float) -> Array:
+    def energy(model, x: Array, target: Array, beta: float) -> Array:
         """Energy for single sample."""
         states = [s.value for s in model.states]
         params = [p.value for p in model.params]
@@ -59,8 +56,8 @@ class EBM(Model):
 
     @jax.jit
     def equilibrate_step(
-        model: Model, x: Array, target: Array, beta: float, lr: float
-    ) -> Model:
+        model, x: Array, target: Array, beta: float, lr: float
+    ) -> "EBM":
         """Single equilibration step."""
         grads = grad_wrt(EBM.energy, is_free, model, x, target, beta)
 
@@ -68,12 +65,15 @@ class EBM(Model):
             Free(s.value - lr * g.value) for s, g in zip(model.states, grads.states)
         ]
 
-        return Model(states=new_states, params=model.params)
+        for i in range(len(new_states)):
+            model = eqx.tree_at(lambda m: m.states[i], model, new_states[i])
+
+        return model
 
     @jax.jit
     def equilibrate(
-        model: Model, x: Array, target: Array, beta: float, lr: float, n_steps: int
-    ) -> Model:
+        model, x: Array, target: Array, beta: float, lr: float, n_steps: int
+    ) -> "EBM":
         """Run equilibration for n_steps."""
 
         def step(m, _):

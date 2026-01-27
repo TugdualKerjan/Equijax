@@ -1,4 +1,3 @@
-from jazz.ebm import Model
 from jazz.types import Free, Param
 import jax
 import equinox as eqx
@@ -14,15 +13,6 @@ def is_param(x) -> bool:
 
 def is_wrapper(x) -> bool:
     return isinstance(x, (Free, Param))
-
-
-def make_filter_spec(model: Model) -> Model:
-    """Create filter spec: 0 for Free (batched), None for Param (shared)."""
-    return jax.tree.map(
-        lambda x: 0 if isinstance(x, Free) else None,
-        model,
-        is_leaf=is_wrapper,
-    )
 
 
 def grad_wrt(fn, filter_fn, pytree, *args, **kwargs):
