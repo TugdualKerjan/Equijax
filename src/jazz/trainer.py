@@ -1,118 +1,87 @@
-from equinox.nn import Linear
-import jax
+from abc import abstractmethod
 import jax.numpy as jnp
 import equinox as eqx
+from jaxtyping import Array
 import optax
-import torch
-import torchvision
-import torchvision.transforms as transforms
+from torch.utils.data.dataloader import DataLoader
 
-# from jazz.ebm import EBM
-from jazz.equiprop import EquiPropEstimator
-from jazz.forward import MLP
-from jazz.variable import Layer
+from jazz.estimator import GradientEstimator
+from jazz.model import Model
 
 
-def load_mnist_data(batch_size=12):
-    """Load MNIST dataset and return train dataloader."""
-    transform = transforms.Compose(
-        [transforms.ToTensor(), transforms.Normalize((0.1307,), (0.3081,))]
-    )
+class Trainer:
+    model: Model
+    train_loader: DataLoader
 
-    train_dataset = torchvision.datasets.MNIST(
-        root="./data", train=True, download=True, transform=transform
-    )
+    def __init__(self, model: Model, train_loader: DataLoader):
+        self.model = model
+        self.train_loader = train_loader
 
-    train_dataloader = torch.utils.data.DataLoader(
-        train_dataset, batch_size=batch_size, shuffle=True, drop_last=True
-    )
+    @abstractmethod
+    def train_step(self, x_batch: Array, target_batch: Array):
+        pass
 
-    return train_dataloader
+    def train(
+        self,
+        num_epochs: int,
+    ):
+        for epoch in range(num_epochs):
+            total_correct = 0
+            total_samples = 0
+
+            for batch_idx, (data, labels) in enumerate(self.train_loader):
+                x_batch = jnp.array(data.numpy().reshape(-1, 784))
+                target_batch = jnp.eye(10)[labels.numpy()]
+
+                self.model = self.train_step(self.model, x_batch, target_batch)
+
+                total_samples += x_batch.shape[0]
+
+                if batch_idx % 100 == 0:
+                    acc = total_correct / total_samples
+                    print(f"Epoch {epoch} | Batch {batch_idx:4d} | Acc: {acc:.4f}")
+
+            epoch_acc = total_correct / total_samples
+            print(f"Epoch {epoch} complete | Accuracy: {epoch_acc:.4f}\n")
+
+        print("Training complete!")
 
 
-def train(
-    model: MLP,
-    # cost: Interaction,  # TODO Should be an EBM
-    optimizer: optax.GradientTransformationExtraArgs,
-    num_epochs: int,
-    batch_size: int = 12,
-):
-    """Train the model using MNIST dataset."""
-    # Load MNIST data
-    train_dataloader = load_mnist_data(batch_size)
+class GradTrainer(Trainer):
+    optimizer: optax.GradientTransformation
+    opt_state: optax.OptState
 
-    # Initialize model layers with proper shapes for MNIST (28x28=784 inputs, 10 outputs)
-    model = eqx.tree_at(
-        lambda m: m.input_layer.layer, model, jnp.ones((batch_size, 784))
-    )
-    model = eqx.tree_at(
-        lambda m: m.hidden_layer.layer, model, jnp.ones((batch_size, 256))
-    )
-    model = eqx.tree_at(
-        lambda m: m.output_layer.layer, model, jnp.ones((batch_size, 10))
-    )
-    model = eqx.tree_at(
-        lambda m: m.target_layer.layer, model, jnp.ones((batch_size, 10))
-    )
+    def __init__(
+        self,
+        model: Model,
+        train_loader: DataLoader,
+        gradient_estimator: GradientEstimator,
+        opt_state: optax.OptState,
+        optimizer: optax.GradientTransformation,
+    ):
+        super().__init__(model=model, train_loader=train_loader)
 
-    optimizer_state = optimizer.init(
-        eqx.filter(model, lambda x: not isinstance(x, Layer))
-    )
+        self.gradient_estimator = gradient_estimator
+        self.optimizer = optimizer
+        self.opt_state = opt_state
 
-    grad_estimator = EquiPropEstimator()
+    def train_step(
+        self,
+        model: Model,
+        x_batch: Array,
+        target_batch: Array,
+        optimizer: optax.GradientTransformation,
+        opt_state: optax.OptState,
+    ) -> tuple[Model, optax.OptState, Array]:
+        """Single training step using filter_vmap."""
+        grads, preds = self.gradient_estimator.value_and_grad(
+            model, x_batch, target_batch
+        )
+        updates, opt_state = optimizer.update(grads, opt_state)
+        model = eqx.apply_updates(model, updates)
 
-    multi = 1
-    for epoch in range(num_epochs):
-        epoch_loss = 0.0
-        epoch_energy = 0.0
-        num_batches = 0
+        # Accuracy (output is the last state)
+        targets = jnp.argmax(target_batch, axis=1)
+        correct = jnp.sum(preds == targets)
 
-        for data, targets in train_dataloader:
-            # Convert PyTorch tensors to JAX arrays and flatten images
-            data_np = data.numpy().reshape(data.shape[0], -1)  # Flatten 28x28 to 784
-            targets_np = targets.numpy()
-
-            # Convert to one-hot encoding for targets
-            targets_onehot = jnp.eye(10)[targets_np]
-
-            # Set input and target data
-            model = eqx.tree_at(
-                lambda m: m.input_layer.layer, model, jnp.array(data_np)
-            )
-            model = eqx.tree_at(lambda m: m.target_layer.layer, model, targets_onehot)
-
-            # Create filter_spec that matches the full structure
-            filter_spec = jax.tree.map(
-                lambda x: 0 if isinstance(x, Layer) else None,
-                model,
-                is_leaf=lambda x: isinstance(x, Layer) or isinstance(x, Linear),
-            )
-            model = eqx.filter_vmap(
-                MLP.equilibriate,
-                in_axes=(filter_spec,),
-                out_axes=filter_spec,
-            )(model)
-            multi = -multi
-            grads = eqx.filter_vmap(
-                grad_estimator.equiprop,
-                in_axes=(filter_spec, None),
-            )(model, multi)
-            grads = jax.tree.map(lambda x: jnp.mean(x, axis=0), grads)
-            updates, optimizer_state = optimizer.update(grads, optimizer_state)
-            model = eqx.apply_updates(model, updates)
-
-            # Calculate loss and energy for this batch
-            loss = jax.vmap(model.cost)(
-                model.output_layer.layer, model.target_layer.layer
-            ).mean()
-            energy = jax.vmap(MLP.__call__, in_axes=(filter_spec,))(model).mean()
-
-            epoch_loss += loss
-            epoch_energy += energy
-            num_batches += 1
-
-        avg_loss = epoch_loss / num_batches
-        avg_energy = epoch_energy / num_batches
-
-        if epoch % 1 == 0:
-            print(f"Epoch {epoch}, Loss: {avg_loss:.4f}, Energy: {avg_energy:.4f}")
+        return model, opt_state, correct

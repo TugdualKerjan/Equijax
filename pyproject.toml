@@ -10,6 +10,9 @@ dependencies = [
     "optax>=0.2.5",
     "torchvision>=0.15.0",
     "torch>=2.0.0",
+    "jax[cuda]>=0.6.2",
+    "sympy>=1.14.0",
+    "sympy2jax>=0.0.7",
 ]
 
 [build-system]
