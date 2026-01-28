@@ -24,7 +24,7 @@ class GradEstimator(eqx.Module):
 
 class BackpropEstimator(GradEstimator):
     @final
-    @jax.jit
+    @eqx.filter_jit
     def value_and_grad(
         self, model: EBM, x_batch: Array, target_batch: Array
     ) -> tuple[EBM, Array]:
@@ -69,7 +69,7 @@ class EquiPropEstimator(GradEstimator):
         self.num_iter = num_iterations
 
     @staticmethod
-    @jax.jit
+    @eqx.filter_jit
     def compute_weight_grads(
         model_free: EBM, model_nudged: EBM, x: Array, target: Array, beta: float
     ) -> EBM:
@@ -86,7 +86,7 @@ class EquiPropEstimator(GradEstimator):
         return EBM(states=[None for _ in model_free.states], params=weight_grads)  # type: ignore
 
     @final
-    @jax.jit
+    @eqx.filter_jit
     def value_and_grad(
         self, model: EBM, x_batch: Array, target_batch: Array
     ) -> tuple[EBM, Array]:
@@ -98,14 +98,14 @@ class EquiPropEstimator(GradEstimator):
 
         # Free phase (beta=0)
         model_free = eqx.filter_vmap(
-            EBM.equilibrate,
+            model.equilibrate,
             in_axes=(None, 0, 0, None, None, None),
             out_axes=filter_spec,
         )(model, x_batch, target_batch, 0.0, self.lr_equi, self.num_iter)
 
         # Nudged phase
         model_nudged = eqx.filter_vmap(
-            EBM.equilibrate,
+            model_free.equilibrate,
             in_axes=(filter_spec, 0, 0, None, None, None),
             out_axes=filter_spec,
         )(

@@ -31,7 +31,7 @@ class EBM(Model):
 
         return EBM(states=states, params=params)
 
-    @jax.jit
+    @eqx.filter_jit
     def energy(model, x: Array, target: Array, beta: float) -> Array:
         """Energy for single sample."""
         states = [s.value for s in model.states]
@@ -54,9 +54,10 @@ class EBM(Model):
 
         return total_energy + beta * c
 
-    @jax.jit
+    @staticmethod
+    @eqx.filter_jit
     def equilibrate_step(
-        model, x: Array, target: Array, beta: float, lr: float
+        model: "EBM", x: Array, target: Array, beta: float, lr: float
     ) -> "EBM":
         """Single equilibration step."""
         grads = grad_wrt(EBM.energy, is_free, model, x, target, beta)
@@ -70,9 +71,10 @@ class EBM(Model):
 
         return model
 
-    @jax.jit
+    @staticmethod
+    @eqx.filter_jit
     def equilibrate(
-        model, x: Array, target: Array, beta: float, lr: float, n_steps: int
+        model: "EBM", x: Array, target: Array, beta: float, lr: float, n_steps: int
     ) -> "EBM":
         """Run equilibration for n_steps."""
 
