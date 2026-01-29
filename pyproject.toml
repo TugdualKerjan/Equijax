@@ -12,6 +12,7 @@ dependencies = [
     "torch>=2.0.0",
     "jax>=0.6.2",
     "optimistix>=0.0.11",
+    "matplotlib>=3.10.8",
 ]
 
 [build-system]
@@ -19,7 +20,7 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["src/"]
 
 [dependency-groups]
 dev = [

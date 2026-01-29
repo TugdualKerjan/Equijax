@@ -1,201 +1,123 @@
-from typing import Dict, List
+from typing import List, Tuple
 import equinox as eqx
-import jax
-from jaxtyping import Array
 
-from jazz.factor import Factor, SymbolicFactor
-from jazz.symbolic import Expression, Variable, Parameter
-from jazz.types import (
-    DimensionedSymbol,
-    Node,
-    NodeType,
-    create_node,
-)
+from jazz.factor import Factor
+from jazz.types import State, InputState
+
+
+# A simple placeholder for where the shared weights will go
+class SharedNode:
+    def __repr__(self):
+        return "SharedNode"
 
 
 class FactorGraph(eqx.Module):
-    """A generic factor graph."""
-
-    nodes: List[Node]
+    # 1. Real fields! No wrappers.
+    input: InputState
+    output: State
     factors: List[Factor]
 
-    def __init__(self, nodes: List[Node], factors: List[Factor]):
-        self.nodes = nodes
-        self.factors = factors
+    # 2. Static Wiring Instructions (Metadata)
+    # These tell JAX how to re-assemble the graph during __call__
+    _source_paths: List[Tuple] = eqx.field(static=True)
+    _dest_paths: List[Tuple] = eqx.field(static=True)
 
-    @classmethod
-    def from_expressions(
-        cls,
-        expressions: List[Expression],
-        key: jax.random.PRNGKey = None,
-    ) -> "FactorGraph":
-        """Initialize factor graph from symbolic expressions with automatic categorization."""
-        if key is None:
-            key = jax.random.PRNGKey(42)
+    def __init__(
+        self,
+        factors: List[Factor],
+        input: InputState,
+        output: State,
+    ):
+        # --- A. Setup the Transient Bundle ---
+        # We temporarily group them to calculate wiring paths.
+        # Order is Critical: Input(0) and Output(1) are first so they become Sources.
+        bundle = (input, output, factors)
 
-        # Extract all symbols from expressions
-        all_symbols = set()
-        for expr in expressions:
-            all_symbols.update(expr.free_symbols())
+        # --- B. Build Registry ---
+        # Map object_id -> list of paths in the bundle
+        registry = {}
 
-        # Create nodes with proper initialization
-        nodes = []
-        keys = jax.random.split(key, len(all_symbols))
+        # Scan Input (0)
+        registry.setdefault(id(input), []).append((0,))
+        # Scan Output (1)
+        registry.setdefault(id(output), []).append((1,))
+        # Scan Factors (2)
+        for i, f in enumerate(factors):
+            for attr in ["input_layer", "output_layer"]:
+                layer = getattr(f, attr)
+                registry.setdefault(id(layer), []).append((2, i, attr))
 
-        for i, symbol_name in enumerate(sorted(all_symbols)):
-            name = symbol_name
+        # --- C. Calculate Wiring Paths ---
+        source_paths = []
+        dest_paths = []
 
-            # Get initialization info from symbol or defaults
-            shape = ()
-            init_method = "normal" if cls._is_parameter_symbol(name) else "zeros"
-            init_scale = 0.1 if cls._is_parameter_symbol(name) else 1.0
+        for locations in registry.values():
+            if len(locations) > 1:
+                # First occurrence is the Source (Canonical Copy)
+                src = locations[0]
+                # All others are Destinations (Placeholders)
+                dsts = locations[1:]
 
-            # Determine node type
-            if cls._is_parameter_symbol(name):
-                node_type = NodeType.PARAMETER
-            elif cls._is_free_variable_symbol(name):
-                node_type = NodeType.FREE_VAR
-            else:
-                node_type = NodeType.VARIABLE
+                for dst in dsts:
+                    source_paths.append(src)
+                    dest_paths.append(dst)
 
-            node = create_node(name, shape, node_type, init_method, init_scale, keys[i])
-            nodes.append(node)
+        # Save paths as static metadata
+        self._source_paths = source_paths
+        self._dest_paths = dest_paths
 
-        # Create factors from expressions
-        factors = []
-        for i, expr in enumerate(expressions):
-            factor_name = f"factor_{i}"
+        # --- D. Install Placeholders ---
+        # We replace the "Destination" spots in the factors with SharedNode
+        # so we don't store duplicate weights.
 
-            # Get symbol names used in this expression
-            symbols_in_expr = expr.free_symbols()
-            var_names = [
-                node.name
-                for node in nodes
-                if not node.is_parameter() and node.name in symbols_in_expr
-            ]
-            param_names = [
-                node.name
-                for node in nodes
-                if node.is_parameter() and node.name in symbols_in_expr
-            ]
+        def where(b):
+            return [self._navigate(b, p) for p in dest_paths]
 
-            is_clamping = any(
-                cls._is_clamping_symbol(s) for s in symbols_in_expr
-            )
+        # Create a bundle where duplicates are erased
+        bundle_with_placeholders = eqx.tree_at(
+            where, bundle, replace_fn=lambda _: SharedNode()
+        )
 
-            factor = SymbolicFactor(
-                expr, factor_name, var_names, param_names, is_clamping=is_clamping
-            )
-            factors.append(factor)
+        # --- E. Assign to Fields ---
+        # Unpack the bundle into the class fields.
+        # self.input/output remain real objects.
+        # self.factors now contains SharedNodes.
+        self.input = bundle_with_placeholders[0]
+        self.output = bundle_with_placeholders[1]
+        self.factors = bundle_with_placeholders[2]
 
-        return cls(nodes, factors)
+    def __call__(self):
+        # 1. Re-create the view of the data
+        current_bundle = (self.input, self.output, self.factors)
 
-    @classmethod
-    def from_variables_and_expressions(
-        cls,
-        variables: List[Variable],
-        parameters: List[Parameter],
-        expressions: List[Expression],
-        key: jax.random.PRNGKey = None,
-    ) -> "FactorGraph":
-        """Initialize factor graph from variables, parameters, and expressions."""
-        if key is None:
-            key = jax.random.PRNGKey(42)
+        # 2. Define Wiring Functions based on stored paths
+        def where(b):
+            return [self._navigate(b, p) for p in self._dest_paths]
 
-        # Create nodes from variables and parameters
-        nodes = []
-        all_symbols = variables + parameters
-        keys = jax.random.split(key, len(all_symbols))
+        def get(b):
+            return [self._navigate(b, p) for p in self._source_paths]
 
-        for i, symbol_obj in enumerate(all_symbols):
-            if isinstance(symbol_obj, Variable):
-                node_type = NodeType.VARIABLE
-                if cls._is_free_variable_symbol(symbol_obj.name):
-                    node_type = NodeType.FREE_VAR
-            else:  # Parameter
-                node_type = NodeType.PARAMETER
+        # 3. Re-assemble!
+        # Copy values from Sources (input/output) to Destinations (factors)
+        final_bundle = eqx.tree_at(where, current_bundle, get(current_bundle))
 
-            node = create_node(
-                symbol_obj.name,
-                symbol_obj.shape,
-                node_type,
-                symbol_obj.init_method,
-                symbol_obj.init_scale,
-                keys[i]
-            )
-            nodes.append(node)
+        # 4. Extract fully wired factors
+        _, _, wired_factors = final_bundle
 
-        # Create factors from expressions
-        factors = []
-        for i, expr in enumerate(expressions):
-            factor_name = f"factor_{i}"
-
-            # Get symbol names used in this expression
-            symbols_in_expr = expr.free_symbols()
-            var_names = [
-                node.name
-                for node in nodes
-                if not node.is_parameter() and node.name in symbols_in_expr
-            ]
-            param_names = [
-                node.name
-                for node in nodes
-                if node.is_parameter() and node.name in symbols_in_expr
-            ]
-
-            is_clamping = any(
-                cls._is_clamping_symbol(s) for s in symbols_in_expr
-            )
-
-            factor = SymbolicFactor(
-                expr, factor_name, var_names, param_names, is_clamping=is_clamping
-            )
-            factors.append(factor)
-
-        return cls(nodes, factors)
-
-    @staticmethod
-    def _is_clamping_symbol(name: str) -> bool:
-        """Check if symbol name indicates a clamping variable (t_i pattern)."""
-        import re
-
-        return bool(re.match(r"t(_\\{?\\d+\\}?|_?\\d+)?$", name))
-
-    @staticmethod
-    def _is_parameter_symbol(name: str) -> bool:
-        """Check if symbol name indicates a parameter (W_i pattern)."""
-        import re
-
-        return bool(re.match(r"W(_\\{?\d+\}?|_?\d+)?$", name))
-
-    @staticmethod
-    def _is_free_variable_symbol(name: str) -> bool:
-        """Check if symbol name indicates a free variable (s_i or y pattern)."""
-        import re
-
-        return name == "y" or bool(re.match(r"s(_\\{?\d+\}?|_?\d+)?$", name))
-
-    def total_energy(self, beta: float = 1.0) -> Array:
-        """Compute total energy as sum of all factor energies."""
+        # 5. Execute
         total = 0.0
-        for factor in self.factors:
-            energy = factor(self.nodes)
-            if factor.is_clamping:
-                total += beta * energy
-            else:
-                total += energy
+        for factor in wired_factors:
+            total = total + factor()
+
         return total
 
-    def get_node_values(self) -> Dict[str, Array]:
-        """Get dictionary of all node values."""
-        return {node.name: node.value for node in self.nodes}
+    # --- Helpers ---
 
-    def get_variable_values(self) -> Dict[str, Array]:
-        """Get dictionary of variable values."""
-        return {
-            node.name: node.value for node in self.nodes if not node.is_parameter()
-        }
-
-    def get_parameter_values(self) -> Dict[str, Array]:
-        """Get dictionary of parameter values."""
-        return {node.name: node.value for node in self.nodes if node.is_parameter()}
+    @staticmethod
+    def _navigate(root, path):
+        """Navigates the (input, output, factors) tuple using a path."""
+        obj = root[path[0]]  # Select tuple section
+        if len(path) > 1:
+            # Dive into factors list: path[1]=index, path[2]=attr
+            obj = getattr(obj[path[1]], path[2])
+        return obj

@@ -1,74 +1,63 @@
 import jax
-import jax.numpy as jnp
 import optax
 
 from jazz.model import FactorGraph
 from jazz.trainer import GradTrainer
+from jazz.estimators.equiprop import EquiPropEstimator
+from jazz.factor import LinearReLU
+from jazz.types import State, InputState
+from jazz.cost import MSE
+from jazz.utils import is_param, is_var
 from jazz.datasets import get_mnist_dataloader
-from jazz.utils import is_parameter, is_node
-from jazz.estimator import EquiPropEstimator
-from jazz.symbolic import Scalar, Parameter, tanh
-
 import equinox as eqx
 
-# 1. Define the model using symbolic expressions (scalar example from notebook)
-x = Scalar("x", init_method="ones", init_scale=2.0)
-s_1 = Scalar("s_1", init_method="zeros")
-y = Scalar("y", init_method="zeros")
-t = Scalar("t", init_method="ones", init_scale=0.8)
-W_1 = Parameter("W_1", init_method="normal", init_scale=0.5)
-W_2 = Parameter("W_2", init_method="normal", init_scale=0.5)
+key = jax.random.PRNGKey(0)
+k1, k2, k3, kf1, kf2, kf3 = jax.random.split(key, 6)
 
-variables = [x, s_1, y, t]
-parameters = [W_1, W_2]
 
-# Define energy factors
-factor1 = 0.5 * (s_1.symbol() - tanh(W_1.symbol() * x.symbol())) ** 2
-factor2 = 0.5 * (y.symbol() - tanh(W_2.symbol() * s_1.symbol())) ** 2
-factor3 = 0.5 * (y.symbol() - t.symbol()) ** 2
-expressions = [factor1, factor2, factor3]
+# Create 3 unique layers (variables)
+input = InputState(shape=(784,), key=k1)
+h_1 = State(shape=(100,), key=k2)
+# h_2 = State(shape=(64,), key=k3)
+output = State(shape=(10,), key=kf3)
+target = InputState(shape=(10,), key=kf3)
 
-# 2. Create the FactorGraph model
-key = jax.random.PRNGKey(123)
-model = FactorGraph.from_variables_and_expressions(variables, parameters, expressions, key=key)
+F1 = LinearReLU(input, h_1, kf1)
+# F2 = LinearReLU(h_1, h_2, kf2)
+F3 = LinearReLU(h_1, output, kf3)
+
+raw_factors = [F1, F3]
+
+# Instantiate the Graph
+# This automatically detects that L1, L2, and L3 appear multiple times
+model = FactorGraph(raw_factors, input=input, output=output)
+cost = MSE(target=target, output=output)
 
 # We need to create a dummy data loader for the trainer
-dummy_data = [(jnp.array([[0.0]]), jnp.array([[0.0]]))]
+dummy_data = get_mnist_dataloader(batch_size=128)
 
 # 3. Setup estimator and optimizer
 ep_estimator = EquiPropEstimator(
+    model=model,
+    cost=cost,
     beta=0.1,
-    lr_equi=0.1,
-    num_iterations=20,
+    lr_equi=0.5,
+    num_iter=20,
 )
 
 optimizer = optax.sgd(0.01)
-params, _ = eqx.partition(model, is_parameter, is_leaf=is_node)
+params, _ = eqx.partition(model, is_param, is_leaf=is_var)
 opt_state = optimizer.init(params)
 
 # 4. Setup trainer
 # The trainer expects a dataloader, so we'll pass a dummy one
 trainer = GradTrainer(
-    model,
+    model=model,
+    cost=cost,
     train_loader=dummy_data,
     grad_estimator=ep_estimator,
     optimizer=optimizer,
     opt_state=opt_state,
 )
 
-print("Training a simple scalar network.\n")
-
-# We can't use the full train method as it's designed for MNIST.
-# Let's do a single training step.
-model, preds = trainer.train_step(model, jnp.array([[2.0]]), jnp.array([[0.8]]))
-
-print("Training step completed.")
-print("Learned parameters:")
-for node in model.nodes:
-    if node.is_parameter():
-        print(f"  {node.name}: {node.value}")
-
-print("\nFree variables:")
-for node in model.nodes:
-    if node.is_free_variable():
-        print(f"  {node.name}: {node.value}")
+trainer.train(num_epochs=1)
