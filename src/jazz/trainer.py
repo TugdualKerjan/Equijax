@@ -6,21 +6,21 @@ import optax
 from torch.utils.data.dataloader import DataLoader
 
 from jazz.estimator import GradEstimator
-from jazz.model import Model
+from jazz.model import FactorGraph
 
 
 class Trainer:
-    model: Model
+    model: FactorGraph
     train_loader: DataLoader
 
-    def __init__(self, model: Model, train_loader: DataLoader):
+    def __init__(self, model: FactorGraph, train_loader: DataLoader):
         self.model = model
         self.train_loader = train_loader
 
     @abstractmethod
     def train_step(
-        self, model: Model, x_batch: Array, target_batch: Array
-    ) -> tuple[Model, Array]:
+        self, model: FactorGraph, x_batch: Array, target_batch: Array
+    ) -> tuple[FactorGraph, Array]:
         pass
 
     def train(
@@ -58,7 +58,7 @@ class GradTrainer(Trainer):
 
     def __init__(
         self,
-        model: Model,
+        model: FactorGraph,
         train_loader: DataLoader,
         grad_estimator: GradEstimator,
         opt_state: optax.OptState,
@@ -72,10 +72,10 @@ class GradTrainer(Trainer):
 
     def train_step(
         self,
-        model: Model,
+        model: FactorGraph,
         x_batch: Array,
         target_batch: Array,
-    ) -> tuple[Model, Array]:
+    ) -> tuple[FactorGraph, Array]:
         """Single training step using filter_vmap."""
         grads, preds = self.grad_estimator.value_and_grad(model, x_batch, target_batch)
         updates, self.opt_state = self.optimizer.update(grads, self.opt_state)  # type: ignore

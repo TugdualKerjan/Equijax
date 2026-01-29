@@ -1,12 +1,15 @@
+from operator import is_
 from abc import abstractmethod
+from functools import partial
 from typing import final
 import jax
 import equinox as eqx
 from jaxtyping import Array
+import optimistix as optx
 
-from jazz.model import EBM, Model
-from jazz.types import Param, Free
-from jazz.utils import grad_wrt, is_param, is_wrapper
+from jazz.model import FactorGraph
+from jazz.types import Node, NodeType
+from jazz.utils import grad_wrt, is_free_variable, is_node, is_parameter
 
 import jax.numpy as jnp
 
@@ -16,46 +19,15 @@ class GradEstimator(eqx.Module):
 
     @abstractmethod
     def value_and_grad(
-        self, model: Model, x_batch: Array, target_batch: Array
-    ) -> tuple[Model, Array]:
+        self, model: FactorGraph, x_batch: Array, target_batch: Array
+    ) -> tuple[FactorGraph, Array]:
         """Calculate gradients for the given model and batch."""
         raise NotImplementedError
 
 
-class BackpropEstimator(GradEstimator):
-    @final
-    @jax.jit
-    def value_and_grad(
-        self, model: EBM, x_batch: Array, target_batch: Array
-    ) -> tuple[EBM, Array]:
-        filter_spec = jax.tree.map(
-            lambda x: 0 if isinstance(x, Free) else None,
-            model,
-            is_leaf=is_wrapper,
-        )
-
-        # Free phase (beta=0)
-        model = eqx.filter_vmap(
-            EBM.equilibrate,
-            in_axes=(None, 0, 0, None, None, None),
-            out_axes=filter_spec,
-        )(model, x_batch, target_batch, 0.0, 0.5, 20)
-
-        grads = grad_wrt(
-            EBM.energy,
-            is_param,
-            model,
-            x_batch,
-            target_batch,
-            1.0,
-        )
-
-        return grads, jnp.argmax(model.states[-1].value, axis=1)
-
-
 class EquiPropEstimator(GradEstimator):
     beta: float
-    lr_equi: float
+    solver: optx.AbstractMinimiser
     num_iter: int
 
     def __init__(
@@ -65,67 +37,108 @@ class EquiPropEstimator(GradEstimator):
         num_iterations: int = 20,
     ):
         self.beta = beta
-        self.lr_equi = lr_equi
+        self.solver = optx.GradientDescent(lr_equi, rtol=1e-5, atol=1e-8)
         self.num_iter = num_iterations
 
-    @staticmethod
-    @jax.jit
-    def compute_weight_grads(
-        model_free: EBM, model_nudged: EBM, x: Array, target: Array, beta: float
-    ) -> EBM:
-        """Contrastive Hebbian weight gradients. Returns full pytree with None for states."""
-        grad_free = grad_wrt(EBM.energy, is_param, model_free, x, target, 0.0)
-        grad_nudged = grad_wrt(EBM.energy, is_param, model_nudged, x, target, beta)
-
-        weight_grads = [
-            Param((gn.value - gf.value) / beta)
-            for gf, gn in zip(grad_free.params, grad_nudged.params)
-        ]
-
-        # Return pytree with None for states, grads for params
-        return EBM(states=[None for _ in model_free.states], params=weight_grads)  # type: ignore
-
     @final
-    @jax.jit
     def value_and_grad(
-        self, model: EBM, x_batch: Array, target_batch: Array
-    ) -> tuple[EBM, Array]:
-        filter_spec = jax.tree.map(
-            lambda x: 0 if isinstance(x, Free) else None,
-            model,
-            is_leaf=is_wrapper,
+        self, model: FactorGraph, x_batch: Array, target_batch: Array
+    ) -> tuple[FactorGraph, Array]:
+        """Calculates gradients for the given model and batch using Equilibrium Propagation."""
+
+        # This function will be vmapped over the batch axis.
+        @partial(
+            jax.vmap,
+            in_axes=(None, 0, 0),
+            out_axes=(
+                eqx.filter(model, is_parameter),
+                0,
+            ),
         )
+        def train_and_infer_single(
+            model: FactorGraph, x: Array, target: Array
+        ) -> tuple[FactorGraph, Array]:
+            # Update the input and target nodes for this specific sample.
+            new_nodes = []
+            for node in model.nodes:
+                if node.name == "x":
+                    new_nodes.append(
+                        Node(value=x, name="x", node_type=NodeType.VARIABLE)
+                    )
+                elif node.name == "t":
+                    new_nodes.append(
+                        Node(value=target, name="t", node_type=NodeType.VARIABLE)
+                    )
+                else:
+                    new_nodes.append(node)
+            model = eqx.tree_at(lambda m: m.nodes, model, new_nodes)
 
-        # Free phase (beta=0)
-        model_free = eqx.filter_vmap(
-            EBM.equilibrate,
-            in_axes=(None, 0, 0, None, None, None),
-            out_axes=filter_spec,
-        )(model, x_batch, target_batch, 0.0, self.lr_equi, self.num_iter)
+            # Free phase
+            y0_free, static_free = eqx.partition(
+                model, is_free_variable, is_leaf=is_node
+            )
 
-        # Nudged phase
-        model_nudged = eqx.filter_vmap(
-            EBM.equilibrate,
-            in_axes=(filter_spec, 0, 0, None, None, None),
-            out_axes=filter_spec,
-        )(
-            model_free,
-            x_batch,
-            target_batch,
-            self.beta,
-            self.lr_equi,
-            self.num_iter,
-        )
+            def free_energy_fn(y, args):
+                m = eqx.combine(y, static_free, is_leaf=is_node)
+                return m.total_energy(beta=0.0)
 
-        # Weight gradients
-        grads = eqx.filter_vmap(
-            self.compute_weight_grads,
-            in_axes=(filter_spec, filter_spec, 0, 0, None),
-        )(model_free, model_nudged, x_batch, target_batch, self.beta)
+            sol_free = optx.minimise(
+                free_energy_fn,
+                self.solver,
+                y0_free,
+                max_steps=self.num_iter,
+                throw=False,
+            )
+            model_free = eqx.combine(sol_free.value, static_free)
 
-        # Average gradients over batch
-        return jax.tree.map(
-            lambda m: Param(jnp.mean(m.value, axis=0)) if is_param(m) else m,
-            grads,
-            is_leaf=is_wrapper,
-        ), jnp.argmax(model_free.states[-1].value, axis=1)
+            # Nudged phase
+            y0_nudged, static_nudged = eqx.partition(
+                model_free, is_free_variable, is_leaf=is_node
+            )
+
+            def nudged_energy_fn(y, args):
+                m = eqx.combine(y, args, is_leaf=is_node)
+                return m.total_energy(beta=self.beta)
+
+            sol_nudged = optx.minimise(
+                nudged_energy_fn,
+                self.solver,
+                y0_nudged,
+                args=static_nudged,
+                max_steps=self.num_iter,
+                throw=False,
+            )
+            model_nudged = eqx.combine(sol_nudged.value, static_nudged)
+
+            # Gradients
+            grad_free = grad_wrt(
+                FactorGraph.total_energy, is_parameter, model_free, beta=0.0
+            )
+            grad_nudged = grad_wrt(
+                FactorGraph.total_energy, is_parameter, model_nudged, beta=self.beta
+            )
+
+            # Contrastive Hebbian update
+            grads = jax.tree.map(
+                lambda gn, gf: (gn - gf) / self.beta, grad_nudged, grad_free
+            )
+
+            # Get prediction from the free model
+            pred = 0.0
+            for node in model_free.nodes:
+                if node.name == "y":
+                    pred = node.value
+                    break
+
+            return grads, pred
+
+        # Run the vmapped function
+        grads, preds = train_and_infer_single(model, x_batch, target_batch)
+
+        # Average gradients over the batch
+        grads = jax.tree.map(lambda x: jnp.mean(x, axis=0), grads)
+
+        # Apply the averaged gradients to the model structure
+        final_grads = eqx.combine(grads, model)
+
+        return final_grads, jnp.argmax(preds, axis=1)
